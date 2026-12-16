@@ -1,0 +1,7 @@
+* text=auto
+*.py text eol=lf
+*.cpp text eol=lf
+*.hpp text eol=lf
+*.sh text eol=lf
+*.sha256 text eol=lf
+neural/launch text eol=lf

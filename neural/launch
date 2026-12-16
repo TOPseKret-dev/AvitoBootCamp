@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Keep the replay, GPU training and ranking in separate, bounded processes.
+set -euo pipefail
+if ! systemctl --user show-environment >/dev/null 2>&1; then
+    echo "A running systemd user manager is required for resource limits." >&2
+    exit 1
+fi
+while systemctl --user is-active --quiet avito-ranking ||
+    ! awk '/Dirty:/ {exit ($2>100000)}' /proc/meminfo ||
+    ! awk 'NR==1 {split($2,kv,"=");exit(kv[2]>23)}' /proc/pressure/io ||
+    ! awk 'NR==1 {split($2,kv,"=");exit(kv[2]>0.8)}' /proc/pressure/memory; do
+    sleep 3
+done
+exec systemd-run --user --quiet --wait --pipe --collect --unit=avito-ranking \
+    --working-directory="$PWD" -p MemoryMax=12G -p MemoryHigh=10G -p MemorySwapMax=0 \
+    -p CPUQuota=350% -p IOWeight=10 -p Nice=12 -p OOMPolicy=kill \
+    --setenv=OMP_NUM_THREADS=3 --setenv=OPENBLAS_NUM_THREADS=1 --setenv=MKL_NUM_THREADS=1 \
+    "$(command -v python3)" -u neural/guard.py "$@"
