@@ -53,27 +53,44 @@
 
 ### Данные и веса
 
-По умолчанию нужны `public_dataset/catalog.parquet`, `public_dataset/history.parquet` и `public_dataset/requests.parquet`. Для точного повтора нужен отдельно передаваемый архив `bootcamp-weights.tar.gz` (около 830 КиБ). Для распаковки выполните следующие команды в корне проекта.
+Для точного повтора используйте код и веса одной версии. Если у вас ещё нет локальной копии, скачайте код по тегу [v1.0.0](https://github.com/TOPseKret-dev/AvitoBootCamp/releases/tag/v1.0.0).
 
 ```bash
-echo '279d4f377a16438a4c5c21d26ed7d851d2e560aeacc81584df0acd451e349a5d  bootcamp-weights.tar.gz' | sha256sum -c -
-tar -xzf bootcamp-weights.tar.gz
-sha256sum -c neural/models.sha256
+git clone --depth 1 --branch v1.0.0 https://github.com/TOPseKret-dev/AvitoBootCamp.git
+cd AvitoBootCamp
+```
+
+Поместите `catalog.parquet`, `history.parquet` и `requests.parquet` из задания в каталог `public_dataset/` в корне проекта. Для расширенного ответа туда же положите `requests_extra.parquet`.
+
+Скачайте [bootcamp-weights.tar.gz](https://github.com/TOPseKret-dev/AvitoBootCamp/releases/download/v1.0.0/bootcamp-weights.tar.gz) из GitHub Releases на хосте. Команды ниже проверяют SHA-256 архива до распаковки и каждого из шести файлов после неё. Если архив уже есть в корне проекта, скачивание пропускается.
+
+```bash
+(
+  set -eu
+  if [ ! -f bootcamp-weights.tar.gz ]; then
+    curl -fL --retry 3 -o bootcamp-weights.tar.gz.part \
+      https://github.com/TOPseKret-dev/AvitoBootCamp/releases/download/v1.0.0/bootcamp-weights.tar.gz
+    mv bootcamp-weights.tar.gz.part bootcamp-weights.tar.gz
+  fi
+  echo '279d4f377a16438a4c5c21d26ed7d851d2e560aeacc81584df0acd451e349a5d  bootcamp-weights.tar.gz' | sha256sum -c -
+  tar -xzf bootcamp-weights.tar.gz
+  sha256sum -c neural/models.sha256
+)
 ```
 
 Комплект содержит пару сетей в одном файле PyTorch, три модели CatBoost и два JSON с описаниями. В Git и образ веса не включены. Без архива можно обучить модели командой `fit`. Точное совпадение после нового обучения на GPU не гарантируется.
 
 ### Docker на CPU
 
-Docker собирает образ с Python 3.12, CPU-сборкой PyTorch, g++, OpenMP и zstd. Запуск не требует сети. Лимиты задаёт Docker. Тесты можно выполнить сразу после сборки.
+Для первой сборки образа и скачивания весов нужен интернет. Образ содержит Python 3.12, CPU-сборку PyTorch, g++, OpenMP и zstd. При инференсе контейнер работает без сети и читает локальные данные и веса из томов только для чтения.
 
 ```bash
 docker build --target cpu -t avito-bootcamp:cpu .
-docker run --rm --network none --cpus=2 --memory=2g --memory-swap=2g \
+docker run --rm --pull=never --network none --cpus=2 --memory=2g --memory-swap=2g \
   --user "$(id -u):$(id -g)" avito-bootcamp:cpu test
 
 mkdir -p runs
-docker run --rm --network none --cpus=3.5 --memory=12g --memory-swap=12g \
+docker run --rm --pull=never --network none --cpus=3.5 --memory=12g --memory-swap=12g \
   --user "$(id -u):$(id -g)" \
   -v "$PWD/public_dataset:/data:ro" -v "$PWD/neural/models:/weights:ro" \
   -v "$PWD/runs:/work" avito-bootcamp:cpu reproduce --output /work/answer.csv
@@ -143,7 +160,7 @@ bash run.sh check runs/answer_extra.csv --requests requests_extra.parquet
 echo 'f2ea40654cdd601ee325c473a92b016a55b49858ab23e77cf3b9e729d03cad20  runs/answer_extra.csv' | sha256sum -c -
 ```
 
-Скрипт оставляет оба файла локально. Публикация результатов и передача весов выполняются отдельно.
+Скрипт оставляет оба файла локально. Расширенный ответ можно сравнить с [файлом в репозитории](answer_extra.csv).
 
 ### Обучение и историческая валидация
 
