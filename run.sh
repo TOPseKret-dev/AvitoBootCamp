@@ -1,69 +1,142 @@
 #!/usr/bin/env bash
 set -euo pipefail
-cd "$(dirname "$0")"
-root=$PWD
-python=${PYTHON:-"$root/.venv/bin/python"}
+root=$(cd "$(dirname "$0")" && pwd)
 usage() {
-    echo 'Usage: bash run.sh {predict [fit_dir] | fit [resume_dir] | validate fit_dir | check answer.csv | test}'
+    cat <<'HELP'
+Usage: bash run.sh MODE [ARG] [OPTIONS]
+  reproduce           verify competition data, weights and byte-identical CSV
+  predict [fit_dir]   predict on compatible Parquet files
+  fit [resume_dir]    train and score the competition data (GPU)
+  validate fit_dir    rebuild the historical controls (GPU)
+  check [answer.csv]  validate recommendations against the configured inputs
+  test                run small tests without data or weights
+Options:
+  --data-dir DIR      Parquet directory (DATA_DIR, default public_dataset)
+  --requests FILE     request file inside that directory (predict/check only)
+  --weights-dir DIR   model bundle (WEIGHTS_DIR, default neural/models)
+  --work-dir DIR      parent for per-run directories (WORK_DIR, default runs)
+  --output FILE       export an additional CSV at this path after validation
+  --guard             use local systemd resource limits, disabled by default
+Set PYTHON to an interpreter path to override .venv/bin/python or python3.
+HELP
 }
+fail() { echo "$*" >&2; exit 2; }
 case "${1:-}" in
     -h|--help) usage; exit 0 ;;
-    fit|predict|validate|check|test) mode=$1 ;;
+    fit|predict|reproduce|validate|check|test) mode=$1; shift ;;
     *) usage >&2; exit 2 ;;
 esac
-[[ $# -le 2 && -x "$python" ]] || { echo 'Check arguments and Python interpreter (.venv or PYTHON).' >&2; exit 2; }
-[[ "$python" = /* ]] || python="$root/$python"
-launch() { neural/launch "$@"; }
+python=${PYTHON:-"$root/.venv/bin/python"}
+if [[ -z ${PYTHON:-} && ! -x $python ]]; then python=python3; fi
+python=$(command -v "$python") || fail "Python interpreter not found"
+[[ $python = /* ]] || python="$PWD/$python"
+export OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 OMP_NUM_THREADS=3 PYTHONOPTIMIZE=0
+data=${DATA_DIR:-"$root/public_dataset"}
+weights=${WEIGHTS_DIR:-"$root/neural/models"}
+work=${WORK_DIR:-"$root/runs"}
+output='' arg='' requests=requests.parquet guard=0 custom_weights=0
+while (($#)); do
+    case $1 in
+        --guard) guard=1 ;;
+        --data-dir|--weights-dir|--work-dir|--output|--requests)
+            [[ $# -ge 2 && -n $2 ]] || fail "Missing value for $1"
+            case $1 in
+                --data-dir) data=$2 ;;
+                --weights-dir) weights=$2; custom_weights=1 ;;
+                --work-dir) work=$2 ;;
+                --output) output=$2 ;;
+                --requests) requests=$2 ;;
+            esac
+            shift ;;
+        -h|--help) usage; exit 0 ;;
+        -*) fail "Unknown option: $1" ;;
+        *) [[ -z $arg ]] || fail "Too many arguments"; arg=$1 ;;
+    esac
+    shift
+done
+
+launch() {
+    if ((guard)); then neural/launch "$@"; else "$@"; fi
+}
 py() { launch "$python" -u "$@"; }
-
 if [[ $mode = test ]]; then
-    py neural/test_contract.py
-    exit
-fi
-if [[ $mode = check ]]; then
-    py independent/check.py "${2:-answer.csv}"
+    [[ -z $arg && -z $output ]] || fail "test requires no files"
+    cd "$root"
+    "$python" -m unittest discover -s neural -p "test_*.py"
     exit
 fi
 
-# Verify prerequisites before sorting the 28 days of events.
-if [[ $mode = predict ]]; then
-    if [[ -n ${2:-} ]]; then
-        weights=$(realpath -e "$2/nr")
-        [[ -s "$weights/t1.pt" && -s "$weights/22_1_compact_stack.json" ]]
-    else
-        weights="$root/neural/models"
-        [[ -d "$weights" ]] || { echo 'Missing neural/models. Supply the fixed bundle or run fit.' >&2; exit 1; }
-        sha256sum -c neural/models.sha256
-    fi
-elif [[ $mode = validate && -z ${2:-} ]]; then
-    usage >&2
-    exit 2
+[[ $requests = *.parquet && $requests != */* ]] || fail "--requests expects a Parquet filename"
+if [[ $mode != predict && $mode != check && $requests != requests.parquet ]]; then
+    fail "Only predict and check accept an alternate request file"
 fi
-if [[ $mode != predict && -n ${2:-} ]]; then
-    dest=$(realpath -e "$2")
-    [[ "$dest" = "$root"/runs/fit.* && -f "$dest/nr/pipeline.json" ]] ||
-        { echo 'Expected a training directory under runs/.' >&2; exit 2; }
+if [[ -n $output ]]; then
+    [[ $mode != validate && $mode != check && $output = *.csv && ! -d $output ]] || fail "Invalid --output"
+    output=$(realpath -m "$output")
+fi
+data=$(realpath -e "$data")
+for name in catalog.parquet history.parquet "$requests"; do
+    [[ -f "$data/$name" ]] || fail "Missing $data/$name"
+done
+if [[ $mode = predict || $mode = reproduce ]]; then
+    if [[ -n $arg ]]; then
+        [[ $mode = predict && $custom_weights = 0 ]] || fail "Use only one weights path"
+        weights="$arg/nr"
+    fi
+    weights=$(realpath -e "$weights") || fail "Missing model directory"
+    while read -r digest file; do
+        file=${file#neural/models/}
+        [[ -s "$weights/$file" ]] || fail "Missing $weights/$file"
+        if [[ $mode = reproduce ]]; then
+            (cd "$weights" && printf '%s  %s\n' "$digest" "$file" | sha256sum -c -)
+        fi
+    done < "$root/neural/models.sha256"
+elif ((custom_weights)); then
+    fail "--weights-dir is only valid for predict or reproduce"
+fi
+if [[ $mode = check && -z $arg ]]; then arg=answer.csv; fi
+if [[ $mode = validate || $mode = check ]]; then
+    [[ -n $arg ]] || fail "$mode requires a path"
+    arg=$(realpath -e "$arg")
+fi
+
+# Each run sees immutable inputs under the filenames expected by the frozen code.
+if [[ ( $mode = fit || $mode = validate ) && -n $arg ]]; then
+    dest=$(realpath -e "$arg")
+    [[ -f "$dest/nr/pipeline.json" && "$(realpath -e "$dest/neural")" = "$root/neural" ]] ||
+        fail "Expected a fit directory from this checkout"
+    for name in history catalog requests; do
+        [[ "$dest/public_dataset/$name.parquet" -ef "$data/$name.parquet" ]] ||
+            fail "Training inputs differ from the saved run"
+    done
 else
-    mkdir -p runs
-    dest=$(mktemp -d "$root/runs/$mode.XXXXXXXX")
-    ln -s "$root"/{public_dataset,independent,neural} "$dest/"
+    mkdir -p "$work"
+    dest=$(mktemp -d "$(realpath "$work")/$mode.XXXXXXXX")
+    ln -s "$root"/{independent,neural} "$dest/"
+    mkdir "$dest/public_dataset"
+    ln -s "$data"/{history,catalog}.parquet "$dest/public_dataset/"
+    ln -s "$data/$requests" "$dest/public_dataset/requests.parquet"
 fi
 echo "Run directory: $dest"
 cd "$dest"
+if [[ $mode = check ]]; then
+    py independent/check.py "$arg"
+    exit
+fi
 mkdir -p nr work neural_results
-launch sha256sum -c independent/data.sha256
+if [[ $mode != predict ]]; then launch sha256sum -c independent/data.sha256; fi
 if [[ ! -s work/queries || ! -s work/catalog || ! -s work/events ]]; then
     py neural/prepare_raw.py
 fi
 for name in events catalog queries; do ln -sfn "../work/$name" "nr/$name"; done
-launch sha256sum -c neural/cache.sha256
+if [[ $mode != predict ]]; then launch sha256sum -c neural/cache.sha256; fi
 py neural/build.py
 
 fit_trees() {
     py neural/rank.py "$1" >>neural_results/trees.log
     py neural/experts.py "$1" >>neural_results/trees.log
 }
-if [[ $mode != predict ]]; then
+if [[ $mode = fit || $mode = validate ]]; then
     py neural/ledger.py verify
 fi
 if [[ $mode = validate ]]; then
@@ -97,8 +170,18 @@ if [[ $mode = fit ]]; then
     fit_trees 1
     weights=nr
 fi
-launch env CUDA_VISIBLE_DEVICES= "$python" -u neural/infer.py "$weights"
+
+flags=()
+if [[ $mode = reproduce ]]; then flags+=(--reproduce); fi
+launch env CUDA_VISIBLE_DEVICES= "$python" -u neural/infer.py "$weights" "${flags[@]}"
 cp nr/answer.csv answer.csv
 sha256sum answer.csv
-if [[ $mode = predict && -z ${2:-} ]]; then sha256sum -c neural/answer.sha256; fi
-echo "$dest/answer.csv"
+if [[ $mode = reproduce ]]; then sha256sum -c neural/answer.sha256; fi
+if [[ -n $output && $output != "$dest/answer.csv" ]]; then
+    mkdir -p "$(dirname "$output")"
+    tmp=$(mktemp "$output.XXXXXXXX")
+    trap 'rm -f -- "$tmp"' EXIT
+    cp answer.csv "$tmp"
+    mv -f -- "$tmp" "$output"
+fi
+echo "${output:-$dest/answer.csv}"

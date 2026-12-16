@@ -20,7 +20,7 @@ def top(q,item,score):
     starts=np.r_[0,np.flatnonzero(groups[1:]!=groups[:-1])+1]
     return order[np.arange(len(q))-np.repeat(starts,np.diff(np.r_[starts,len(q)]))<10]
 
-def predict(path):
+def predict(path, *, reproduce=False):
     start=clock()
     import torch
     from teacher import load,predict as nn_predict
@@ -32,9 +32,12 @@ def predict(path):
     cols=bundle[-1]['schema']
     meta=json.loads((path/'22_1_compact_stack.json').read_text())
     fields=meta['columns']
-    assert fields[:len(cols)]==cols
+    if len(cols) != 266 or len(fields) != 292 or fields[:len(cols)] != cols:
+        raise ValueError('Incompatible neural and CatBoost input schemas')
     stack=Ranker('22_1_compact_stack',fields,path)
     base=Ranker('27_1_original_baseline',cols,path)
+    if base.info['columns'] != cols[:93] or stack.info['variant'] != 'stack' or base.info['variant'] != 'baseline':
+        raise ValueError('Incompatible CatBoost models')
     assert stack.info['days']==list(range(22,0,-1)) and base.info['days']==list(range(27,0,-1))
     log(loading=clock()-start,torch=str(torch.__version__))
     def score(a):
@@ -80,15 +83,23 @@ def predict(path):
             process.wait()
         for k in ['0.part','0.z']:
             if (W/k).is_symlink():(W/k).unlink()
-    assert n==10073666
+    # Even an empty retrieval has a schema and can be completed from the catalog.
+    if schema(0) != cols:
+        raise ValueError('C++ feature order differs from the neural checkpoint')
+    if reproduce and n != 10_073_666:
+        raise ValueError(f'Unexpected number of contest candidate pairs: {n}')
     log(replay_and_rank=clock()-t,rows=n,seconds_nn_base_stack_top=total.tolist())
     tic=clock()
     import pandas as pd
     sys.path.insert(0,str(Path('independent').resolve()))
     from export import export
-    out=pd.DataFrame(dict(zip(['qid','item','score'],[np.concatenate(x) for x in zip(*parts)])))
-    export(W/'answer.csv', out)
+    if parts:
+        out = pd.DataFrame(dict(zip(['qid', 'item', 'score'], map(np.concatenate, zip(*parts)))))
+    else:
+        out = pd.DataFrame({'qid': np.empty(0, 'i4'), 'item': np.empty(0, 'i4'),
+                            'score': np.empty(0, 'f8')})
+    export(W/'answer.csv', out, contest=reproduce)
     log(export_including_validation=clock()-tic,elapsed=clock()-start,sha256=sha(W/'answer.csv'))
 
 if __name__=='__main__':
-    predict(Path(sys.argv[1]))
+    predict(Path(sys.argv[1]), reproduce='--reproduce' in sys.argv[2:])

@@ -3,13 +3,14 @@ import duckdb
 from check import validate
 
 
-def export(path, top_scores):
+def export(path, top_scores, *, contest=False):
     db = duckdb.connect(config={"threads": 4, "memory_limit": "2GB"})
     req='public_dataset/requests.parquet'
     cat='public_dataset/catalog.parquet'
     db.sql(f"""create view q as
-        select row_number() over(order by request_id) qid,r.*,c.* exclude(item_id)
-        from '{req}' r join '{cat}' c on anchor_item_id=item_id""")
+        select row_number() over(order by r.request_id) qid,r.request_id,r.user_id,r.anchor_item_id,
+               c.microcat_id,c.region_id,c.location_id
+        from '{req}' r join '{cat}' c on r.anchor_item_id=c.item_id""")
     db.register("top_scores", top_scores)
     query = "select qid,item,score as s from top_scores"
     db.sql(f"""create table top10 as select qid,item,s from ({query})
@@ -31,6 +32,6 @@ def export(path, top_scores):
         select request_id,coalesce(string_agg(item::varchar,' ' order by r),'') item_ids
         from q left join ranked using(qid) group by request_id order by request_id)
         to '{path}' (format csv,header true)""")
-    validate(path)
+    validate(path, contest=contest)
     print('distinct',db.sql('select count(distinct item) from top10').fetchone())
     db.close()

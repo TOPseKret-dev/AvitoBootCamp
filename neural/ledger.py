@@ -11,7 +11,7 @@ from storage import W, sha, contract
 PATH = W / 'pipeline.json'
 SCRIPTS = (
     'teacher.py', 'nets.py', 'rank.py', 'experts.py', 'rolling.py', 'prepare_raw.py',
-    'infer.py',
+    'inputs.py', 'infer.py',
     'ledger.py',
 )
 
